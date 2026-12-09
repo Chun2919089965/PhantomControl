@@ -1,6 +1,6 @@
 # PhantomControl 消息配置文件
 # 配置文件版本（请勿手动修改，升级插件时会自动更新）
-config-version: 3
+config-version: 4
 
 # 主命令消息
 command:
@@ -12,11 +12,15 @@ command:
   disabled: "&c❌ 幻翼控制已禁用，幻翼不会生成。"
   usage: "&6使用方法: /phantomcontrol &a[check|status|enable|disable|on|off]"
   no-permission: "&c你没有执行此命令的权限"
+  storage-error: "&c玩家数据暂时不可用，或保存尚未确认。请稍后查询状态。"
+  change-blocked: "&e此次修改未生效，请检查权限或重试。"
+  status-loading: "&e正在加载"
   cannot-disable: "&c你没有权限禁用幻翼控制，幻翼将保持启用状态"
 
 # 重载命令消息
 reload-command:
   success: "&a✅ PhantomControl 配置已成功重载！"
+  migrated: "&a迁移完成，读取 %count% 条，已写入 %count% 条，失败 0 条。"
   commands-restart-required: "&e⚠ 命令名称或别名已修改；其他配置已生效，命令变更将在服务器重启后生效。"
   error: "&c❌ 重载配置时发生错误: %error%"
   no-permission: "&c你没有权限使用此命令！"
@@ -41,9 +45,10 @@ admin:
   
   # 服务器状态命令消息
   server-status-header: "&a📊 服务器幻翼状态统计 📊"
+  server-status-loading: "&e正在加载: %count% 人"
   server-status-total: "&a总在线人数: %count%"
-  server-status-enabled: "&a✅ 启用幻翼 (会生成): %count% 人 (%percentage%%%)"
-  server-status-disabled: "&c❌ 禁用幻翼 (不会生成): %count% 人 (%percentage%%%)"
+  server-status-enabled: "&a✅ 启用幻翼 (会生成): %count% 人 (%percentage%%)"
+  server-status-disabled: "&c❌ 禁用幻翼 (不会生成): %count% 人 (%percentage%%)"
 
 # 帮助消息
 help:

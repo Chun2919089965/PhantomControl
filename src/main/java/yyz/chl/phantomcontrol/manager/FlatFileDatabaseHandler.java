@@ -1,87 +1,66 @@
 package yyz.chl.phantomcontrol.manager;
 
 import org.bukkit.configuration.file.YamlConfiguration;
-import yyz.chl.phantomcontrol.PhantomControl;
-
-import java.io.File;
+import org.bukkit.configuration.InvalidConfigurationException;
 import java.io.IOException;
+import java.nio.file.*;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.UUID;
 
-public class FlatFileDatabaseHandler implements DatabaseHandler {
-    
-    private final PhantomControl plugin;
-    private final File dataFile;
-    private final Object dataLock = new Object();
-    private YamlConfiguration dataConfig;
-    private volatile boolean dirty;
-    
-    public FlatFileDatabaseHandler(PhantomControl plugin) {
-        this.plugin = plugin;
-        this.dataFile = new File(plugin.getDataFolder(), "playerdata.yml");
-        this.dataConfig = YamlConfiguration.loadConfiguration(dataFile);
+/** All access is serialized by DatabaseManager. Publish the new image only after the rename succeeds. */
+final class FlatFileDatabaseHandler implements DatabaseHandler {
+    private final Path file;
+    private Map<UUID, Boolean> records = new HashMap<>();
+
+    FlatFileDatabaseHandler(Path file) {
+        this.file = file;
     }
-    
-    @Override
+
     public void connect() {
-        if (!plugin.getDataFolder().exists()) {
-            plugin.getDataFolder().mkdirs();
-        }
-        
-        if (!dataFile.exists()) {
-            try {
-                dataFile.createNewFile();
-            } catch (IOException e) {
-                plugin.getLogger().severe("无法创建玩家数据文件: " + e.getMessage());
-            }
-        }
-    }
-    
-    @Override
-    public void initialize() {
-    }
-    
-    @Override
-    public boolean loadPlayerData(UUID playerId) {
-        synchronized (dataLock) {
-            return dataConfig.getBoolean(playerId.toString(), true);
-        }
-    }
-    
-    @Override
-    public void savePlayerData(UUID playerId, boolean phantomsEnabled) {
-        synchronized (dataLock) {
-            dataConfig.set(playerId.toString(), phantomsEnabled);
-            dirty = true;
-        }
-    }
-    
-    @Override
-    public void saveAllData(Map<UUID, Boolean> playerDataMap) {
-        synchronized (dataLock) {
-            for (Map.Entry<UUID, Boolean> entry : playerDataMap.entrySet()) {
-                dataConfig.set(entry.getKey().toString(), entry.getValue());
-            }
-            dirty = true;
-            saveConfig();
-        }
-    }
-    
-    @Override
-    public void closeConnection() {
-        synchronized (dataLock) {
-            if (dirty) {
-                saveConfig();
-            }
-        }
-    }
-    
-    private void saveConfig() {
         try {
-            dataConfig.save(dataFile);
-            dirty = false;
-        } catch (IOException e) {
-            plugin.getLogger().severe("无法保存玩家数据: " + e.getMessage());
+            Files.createDirectories(file.getParent());
+            if (Files.notExists(file)) Files.createFile(file);
+            YamlConfiguration yaml = new YamlConfiguration();
+            yaml.load(file.toFile());
+            for (String key : yaml.getKeys(false)) {
+                if (!yaml.isBoolean(key)) throw new IllegalArgumentException("Expected boolean for " + key);
+                records.put(UUID.fromString(key), yaml.getBoolean(key));
+            }
+        } catch (IOException | InvalidConfigurationException e) {
+            throw new IllegalStateException("Cannot load " + file, e);
         }
     }
+
+    public void initialize() {}
+
+    public boolean loadPlayerData(UUID id) {
+        return records.getOrDefault(id, true);
+    }
+
+    public Map<UUID, Boolean> readAll() {
+        return Map.copyOf(records);
+    }
+
+    public void saveAllData(Map<UUID, Boolean> changes) {
+        if (records.entrySet().containsAll(changes.entrySet())) return;
+        Map<UUID, Boolean> next = new HashMap<>(records);
+        next.putAll(changes);
+        YamlConfiguration yaml = new YamlConfiguration();
+        next.forEach((id, value) -> yaml.set(id.toString(), value));
+        try {
+            Path temp = Files.createTempFile(file.getParent(), "playerdata-", ".tmp");
+            try {
+                yaml.save(temp.toFile());
+                Files.move(temp, file, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                records = next;
+            } finally {
+                Files.deleteIfExists(temp);
+            }
+        } catch (IOException e) {
+            throw new IllegalStateException("Cannot replace " + file, e);
+        }
+    }
+
+    public void closeConnection() {}
 }

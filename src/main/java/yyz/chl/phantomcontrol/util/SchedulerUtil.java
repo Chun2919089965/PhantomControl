@@ -35,6 +35,21 @@ public class SchedulerUtil {
                 TimeUnit.SECONDS);
     }
 
+    public static <T> java.util.concurrent.CompletableFuture<T> onPlayer(
+            org.bukkit.entity.Player player, java.util.function.Supplier<T> action) {
+        var result = new java.util.concurrent.CompletableFuture<T>();
+        Runnable retired = () -> result.completeExceptionally(new IllegalStateException("Player disconnected"));
+        try {
+            if (player.getScheduler().run(getPlugin(), task -> {
+                try { result.complete(action.get()); }
+                catch (RuntimeException e) { result.completeExceptionally(e); }
+            }, retired) == null) retired.run();
+        } catch (RuntimeException e) {
+            result.completeExceptionally(e);
+        }
+        return result;
+    }
+
     public static void cancelTask(Object taskId) {
         if (taskId instanceof ScheduledTask scheduledTask) {
             scheduledTask.cancel();

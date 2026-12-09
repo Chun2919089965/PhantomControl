@@ -70,6 +70,15 @@ public class PhantomControl extends JavaPlugin {
         
         listenerManager = new ListenerManager(this, databaseManager, phantomManager, guiManager, configManager, messageUtil);
         
+        databaseManager.onPlayerLoaded(id -> {
+            var player = Bukkit.getPlayer(id);
+            if (player != null) yyz.chl.phantomcontrol.util.SchedulerUtil.onPlayer(player, () -> {
+                phantomManager.applyPhantomSettings(player);
+                guiManager.updateGUI(player);
+                return true;
+            });
+        });
+        refreshOnlinePlayers();
         startAutoSaveTask();
         
         registerPlaceholderAPI();
@@ -100,7 +109,7 @@ public class PhantomControl extends JavaPlugin {
     
     private void registerPlaceholderAPI() {
         if (getServer().getPluginManager().getPlugin("PlaceholderAPI") != null) {
-            new yyz.chl.phantomcontrol.placeholder.PhantomControlPlaceholder(this, phantomManager, configManager).register();
+            new yyz.chl.phantomcontrol.placeholder.PhantomControlPlaceholder(this, configManager).register();
             getLogger().info("已成功注册PlaceholderAPI扩展！");
         } else {
             getLogger().info("未检测到PlaceholderAPI，跳过扩展注册。");
@@ -125,7 +134,11 @@ public class PhantomControl extends JavaPlugin {
         }
 
         if (databaseManager != null) {
-            databaseManager.closeConnection();
+            try {
+                databaseManager.closeConnection();
+            } catch (RuntimeException e) {
+                getLogger().log(java.util.logging.Level.SEVERE, "Could not save pending player changes at shutdown", e);
+            }
         }
 
         if (isPaperRuntime()) {
@@ -165,24 +178,48 @@ public class PhantomControl extends JavaPlugin {
         return guiManager;
     }
     
-    public ReloadResult reloadAll() {
-        ConfigManager.RuntimeConfigSnapshot previousConfig = configManager.snapshotRuntimeConfig();
-        boolean databaseReloaded;
+    private final java.util.concurrent.atomic.AtomicBoolean reloading = new java.util.concurrent.atomic.AtomicBoolean();
 
+    public java.util.concurrent.CompletableFuture<ReloadResult> reloadAllAsync(boolean migrate) {
+        if (!reloading.compareAndSet(false, true)) {
+            return java.util.concurrent.CompletableFuture.failedFuture(new IllegalStateException("Reload already in progress"));
+        }
+        ConfigManager.RuntimeConfigSnapshot previous = configManager.snapshotRuntimeConfig();
         try {
             configManager.reloadConfig();
-            databaseReloaded = databaseManager.reloadDatabase();
+            return databaseManager.reloadDatabase(configManager, migrate).handle((result, failure) -> {
+                if (failure != null) {
+                    configManager.restoreRuntimeConfig(previous);
+                    throw new java.util.concurrent.CompletionException(failure);
+                }
+                return result;
+            }).thenCompose(result -> {
+                var applied = new java.util.concurrent.CompletableFuture<ReloadResult>();
+                Bukkit.getGlobalRegionScheduler().execute(this, () -> {
+                    try {
+                        phantomManager.reloadConfig();
+                        guiManager.refreshGUIConfig();
+                        refreshAutoSaveTask();
+                        if (result.changed()) refreshOnlinePlayers();
+                        applied.complete(new ReloadResult(result.changed(),
+                                !commandManager.isConfiguredCommandRegistrationCurrent(), result.migrated()));
+                    } catch (RuntimeException e) {
+                        applied.completeExceptionally(e);
+                    }
+                });
+                return applied;
+            }).whenComplete((result, failure) -> reloading.set(false));
         } catch (RuntimeException e) {
-            configManager.restoreRuntimeConfig(previousConfig);
-            throw e;
+            configManager.restoreRuntimeConfig(previous);
+            reloading.set(false);
+            return java.util.concurrent.CompletableFuture.failedFuture(e);
         }
+    }
 
-        phantomManager.reloadConfig();
-        guiManager.refreshGUIConfig();
-        refreshAutoSaveTask();
-
-        return new ReloadResult(databaseReloaded,
-                !commandManager.isConfiguredCommandRegistrationCurrent());
+    private void refreshOnlinePlayers() {
+        for (var player : Bukkit.getOnlinePlayers()) {
+            databaseManager.loadPlayerData(player);
+        }
     }
 
     private void startAutoSaveTask() {
@@ -222,6 +259,6 @@ public class PhantomControl extends JavaPlugin {
         this.activeAutoSaveInterval = -1;
     }
 
-    public record ReloadResult(boolean databaseReloaded, boolean commandsRequireRestart) {
+    public record ReloadResult(boolean databaseReloaded, boolean commandsRequireRestart, int migrated) {
     }
 }

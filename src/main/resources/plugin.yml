@@ -9,6 +9,7 @@ softdepend: [PlaceholderAPI]
 libraries:
   - "com.zaxxer:HikariCP:5.1.0"
   - "com.mysql:mysql-connector-j:8.0.33"
+  - "org.postgresql:postgresql:42.7.10"
 permissions:
   phantomcontrol.reload:
     description: 幻翼控制重载命令权限

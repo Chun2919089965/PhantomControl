@@ -4,17 +4,14 @@ import me.clip.placeholderapi.expansion.PlaceholderExpansion;
 import org.bukkit.entity.Player;
 import yyz.chl.phantomcontrol.PhantomControl;
 import yyz.chl.phantomcontrol.manager.ConfigManager;
-import yyz.chl.phantomcontrol.manager.PhantomManager;
 
 public class PhantomControlPlaceholder extends PlaceholderExpansion {
 
     private final PhantomControl plugin;
-    private final PhantomManager phantomManager;
     private final ConfigManager configManager;
 
-    public PhantomControlPlaceholder(PhantomControl plugin, PhantomManager phantomManager, ConfigManager configManager) {
+    public PhantomControlPlaceholder(PhantomControl plugin, ConfigManager configManager) {
         this.plugin = plugin;
-        this.phantomManager = phantomManager;
         this.configManager = configManager;
     }
 
@@ -49,11 +46,13 @@ public class PhantomControlPlaceholder extends PlaceholderExpansion {
             return "";
         }
 
+        Boolean status = plugin.getDatabaseManager().cachedStatus(player.getUniqueId());
         switch (identifier.toLowerCase()) {
             case "enabled":
-                return String.valueOf(phantomManager.hasPhantomsEnabled(player));
+                return status == null ? "" : status.toString();
             case "status":
-                return phantomManager.hasPhantomsEnabled(player) 
+                if (status == null) return configManager.getMessage(player, "command.status-loading", "Loading");
+                return status
                     ? configManager.getMessage(player, "command.status_enabled", "Enabled") 
                     : configManager.getMessage(player, "command.status_disabled", "Disabled");
             default:

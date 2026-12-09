@@ -1,6 +1,6 @@
 # PhantomControl Message Configuration File
 # 配置文件版本（请勿手动修改，升级插件时会自动更新）
-config-version: 3
+config-version: 4
 
 # Main command messages
 command:
@@ -12,11 +12,15 @@ command:
   disabled: "&c❌ PhantomControl has been disabled, phantoms will not spawn."
   usage: "&6Usage: /phantomcontrol &a[check|status|enable|disable|on|off]"
   no-permission: "&cYou do not have permission to execute this command"
+  storage-error: "&cPlayer data is unavailable or the save is unconfirmed. Check the status again shortly."
+  change-blocked: "&eThe change was not applied. Check permissions or try again."
+  status-loading: "&eLoading"
   cannot-disable: "&cYou do not have permission to disable phantom control, phantoms will remain enabled"
 
 # Reload command messages
 reload-command:
   success: "&a✅ PhantomControl configuration has been successfully reloaded!"
+  migrated: "&aMigration complete. Read %count%, committed %count%, failed 0."
   commands-restart-required: "&e⚠ Command names or aliases changed. Other settings are active; command changes require a server restart."
   error: "&c❌ An error occurred while reloading configuration: %error%"
   no-permission: "&cYou do not have permission to use this command!"
@@ -41,9 +45,10 @@ admin:
   
   # Server status command messages
   server-status-header: "&a📊 Server Phantom Status Statistics 📊"
+  server-status-loading: "&eLoading: %count% players"
   server-status-total: "&aTotal online players: %count%"
-  server-status-enabled: "&a✅ Enabled phantoms (will spawn): %count% players (%percentage%%%)"
-  server-status-disabled: "&c❌ Disabled phantoms (will not spawn): %count% players (%percentage%%%)"
+  server-status-enabled: "&a✅ Enabled phantoms (will spawn): %count% players (%percentage%%)"
+  server-status-disabled: "&c❌ Disabled phantoms (will not spawn): %count% players (%percentage%%)"
 
 # Help messages
 help:

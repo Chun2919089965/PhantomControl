@@ -1,6 +1,6 @@
 # PhantomControl 插件文档
 
-![Version](https://img.shields.io/badge/版本-v2.1.1-blue)
+![Version](https://img.shields.io/badge/版本-v2.2.0-blue)
 ![License](https://img.shields.io/badge/开源许可证-AGPL3-green)
 ![Minecraft](https://img.shields.io/badge/Minecraft-1.20.1%2B-orange)
 ![Folia](https://img.shields.io/badge/Folia-支持-brightgreen)
@@ -20,7 +20,7 @@ Minecraft 高版本机制中，长时间未睡觉的玩家会被幻翼攻击，�
 
 - **管理员管理**：支持单独/批量修改玩家幻翼状态、查看当前在线玩家状态统计
 
-- **双数据库适配**：支持 FlatFile 本地文件、MySQL 远程数据库两种存储方案
+- **玩家数据存储**：支持 FlatFile、MySQL 和 PostgreSQL，提供全量迁移命令
 
 - **服务端兼容**：专为 Paper API 开发，适配 Paper、Folia 服务端，不支持 Spigot
 
@@ -52,7 +52,7 @@ Minecraft 高版本机制中，长时间未睡觉的玩家会被幻翼攻击，�
 
 ### 安装步骤
 
-1. 下载最新版本 `PhantomControl-2.1.1.jar` 插件文件
+1. 下载最新版本 `PhantomControl-2.2.0.jar` 插件文件
 
 2. 将插件放入服务器 `plugins` 文件夹
 
@@ -60,7 +60,7 @@ Minecraft 高版本机制中，长时间未睡觉的玩家会被幻翼攻击，�
 
 4. 按需修改配置后，执行重载命令即可生效
 
-> **💡 专属适配说明**：Paper/Folia 服务端可通过自带 Libraries 自动下载 HikariCP、MySQL 驱动，无需手动安装依赖！
+> **💡 专属适配说明**：Paper/Folia 服务端可通过自带 Libraries 自动下载 HikariCP、MySQL 和 PostgreSQL 驱动，无需手动安装依赖！
 
 ## ⚙️ 核心配置说明
 
@@ -70,7 +70,7 @@ Minecraft 高版本机制中，长时间未睡觉的玩家会被幻翼攻击，�
 
 ```yaml
 database:
-  type: "flatfile" # 存储类型：flatfile(本地文件) / mysql(远程数据库)
+  type: "flatfile" # 存储类型：flatfile / mysql / postgresql
   auto-save-interval: 300 # 自动保存间隔(秒)，0=关闭自动保存
   cache-timeout-minutes: 60 # 数据缓存过期时间(分钟)
   mysql:
@@ -79,7 +79,24 @@ database:
     password: "password" # 数据库密码
     database: "phantom_control" # 数据库名称
     prefix: "phc_" # 数据表前缀
+  postgresql:
+    address: "localhost:5432"
+    username: "username"
+    password: "password"
+    database: "phantom_control"
+    prefix: "phc_"
+    sslmode: "prefer"
 ```
+
+#### 将已有玩家数据迁移到 PostgreSQL
+
+1. 用原存储启动 2.2.0，确认插件已加载。创建目标 PostgreSQL 数据库，给连接账号授予建表和读写权限。
+2. 在运行期间修改 `database.type` 为 `postgresql`，填写 `database.postgresql`。默认端口为 5432，`sslmode` 可按服务商要求设置为 `require` 或 `verify-full`。
+3. 直接执行 `/pcr migrate`（需要 `phantomcontrol.reload`）。插件先保存待写修改，复制包含离线玩家的全部记录，再切换连接并刷新在线玩家。命令显示读取、写入和失败数量。相同 UUID 以源库值为准，目标库独有记录保留。导入失败时继续使用原存储，可以修正配置后重试。
+
+普通 `/pcr` 会直接切换到目标数据库，读取目标已有设置。需要复制旧记录时，先执行迁移命令。FlatFile、MySQL、PostgreSQL 之间都可以按此流程迁移。迁移读取源库时请暂停其他共享该库的服务器写入。
+
+玩家命令和 GUI 会等待登录数据加载及保存确认。数据库暂时不可用时，插件保留待写修改，运行期间每 30 秒重试。自动保存只刷新尚待写入的记录。
 
 ### 2. 世界黑白名单配置
 
@@ -150,6 +167,7 @@ settings:
 | --- | --- | --- |
 | `/pc enable/on` | 开启个人幻翼生成 | `phantomcontrol.use`（默认全员） |
 | `/pc disable/off` | 关闭个人幻翼生成 | `phantomcontrol.use`（默认全员） |
+| `/pc toggle/switch` | 切换个人幻翼生成状态 | `phantomcontrol.use`（默认全员） |
 | `/pc status/check` | 查看自身幻翼开关状态 | `phantomcontrol.use`（默认全员） |
 | `/pc gui/menu` | 打开可视化控制界面 | `phantomcontrol.use`（默认全员） |
 | `/pc help` | 查看插件帮助文档 | `phantomcontrol.use`（默认全员） |
@@ -185,7 +203,7 @@ settings:
 
 ## 💻 开发者 API 文档
 
-v2.1.1 提供公开 API 与自定义事件，通过 Bukkit ServicesManager 注册，支持第三方插件联动，包含**同步查询、异步读写、状态监听、拦截监听**能力。
+v2.2.0 提供公开 API 与自定义事件，通过 Bukkit ServicesManager 注册，支持第三方插件联动，包含**同步查询、异步读写、状态监听、拦截监听**能力。
 
 ### 1. 获取 API 实例
 
@@ -305,7 +323,7 @@ PhantomControl 集成 **bStats 服务器统计**，用于匿名统计插件装�
 
 - **作者**：CHL_chun
 
-- **当前版本**：v2.1.1
+- **当前版本**：v2.2.0
 
 - **开源协议**：[GNU AGPL v3.0](https://github.com/Chun2919089965/PhantomControl/blob/main/LICENSE)
 

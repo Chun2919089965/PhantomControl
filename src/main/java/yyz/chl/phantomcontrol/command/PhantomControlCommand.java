@@ -1,6 +1,10 @@
 package yyz.chl.phantomcontrol.command;
 
+import org.bukkit.Bukkit;
 import org.bukkit.OfflinePlayer;
+import java.util.*;
+import java.util.concurrent.CompletableFuture;
+import yyz.chl.phantomcontrol.util.SchedulerUtil;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandExecutor;
 import org.bukkit.command.CommandSender;
@@ -58,37 +62,33 @@ public class PhantomControlCommand implements CommandExecutor {
         switch (subCommand) {
             case "enable":
             case "on":
-                enablePlayer(player);
+                changeSelf(player, true);
                 break;
             case "disable":
             case "off":
-                if (!disablePlayer(player)) {
-                    messageUtil.sendMessage(player, configManager.getMessage(player, "command.cannot-disable"));
-                }
+                changeSelf(player, false);
                 break;
             case "toggle":
             case "switch":
             case "切换":
-                if (phantomManager.hasPhantomsEnabled(player)) {
-                    if (!disablePlayer(player)) {
-                        messageUtil.sendMessage(player, configManager.getMessage(player, "command.cannot-disable"));
-                    }
-                } else {
-                    enablePlayer(player);
-                }
+                changeSelf(player, null);
                 break;
             case "status":
             case "check":
-                boolean status = phantomManager.hasPhantomsEnabled(player);
-                String statusText = status ? configManager.getMessage(player, "command.status_enabled") : configManager.getMessage(player, "command.status_disabled");
-                String statusMessage = configManager.formatMessage(player, "command.status", 
-                    "%status%", statusText);
-                messageUtil.sendMessage(player, statusMessage);
+                messageUtil.onResult(player, phantomManager.withLoadedPlayer(player, () -> {
+                    boolean status = phantomManager.hasPhantomsEnabled(player);
+                    String value = configManager.getMessage(player, status ? "command.status_enabled" : "command.status_disabled");
+                    messageUtil.sendMessage(player, configManager.formatMessage(player, "command.status", "%status%", value));
+                    return true;
+                }), () -> {});
                 break;
             case "gui":
             case "menu":
             case "界面":
-                guiManager.openPhantomControlGUI(player);
+                messageUtil.onResult(player, phantomManager.withLoadedPlayer(player, () -> {
+                    guiManager.openPhantomControlGUI(player);
+                    return true;
+                }), () -> {});
                 break;
             case "admin":
                 handleAdminCommand(player, args);
@@ -141,71 +141,61 @@ public class PhantomControlCommand implements CommandExecutor {
             return;
         }
 
-        String targetPlayerName = args[2];
-
-        // 先查在线玩家，再查离线玩家
-        Player targetPlayer = org.bukkit.Bukkit.getPlayer(targetPlayerName);
-        boolean targetOffline = (targetPlayer == null);
-        java.util.UUID targetUuid = null;
-
-        if (targetOffline) {
-            OfflinePlayer offlinePlayer = resolveOfflinePlayer(targetPlayerName);
-            if (offlinePlayer == null) {
-                String message = configManager.formatMessage(player, "admin.player-not-found", "%player%", targetPlayerName);
-                messageUtil.sendMessage(player, message);
+        String name = args[2];
+        resolve(name).whenComplete((target, lookupError) -> {
+            if (lookupError != null || target == null) {
+                SchedulerUtil.onPlayer(player, () -> {
+                    String key = lookupError == null ? "admin.player-not-found" : "command.storage-error";
+                    messageUtil.sendMessage(player, configManager.formatMessage(player, key, "%player%", name));
+                    return true;
+                });
                 return;
             }
-            targetUuid = offlinePlayer.getUniqueId();
-        }
-
-        switch (adminSubCommand) {
-            case "enable":
-                if (targetOffline) {
-                    plugin.getDatabaseManager().setPlayerPhantomsStatusDirect(targetUuid, true);
-                } else {
-                    enablePlayer(targetPlayer, PhantomStatusChangeSource.ADMIN_COMMAND);
-                }
-                String enableMsg = configManager.formatMessage(player, "admin.enable-success", "%player%", targetPlayerName);
-                messageUtil.sendMessage(player, enableMsg);
-                break;
-            case "disable":
-                boolean disabled;
-                if (targetOffline) {
-                    plugin.getDatabaseManager().setPlayerPhantomsStatusDirect(targetUuid, false);
-                    disabled = true;
-                } else {
-                    disabled = disablePlayer(targetPlayer, PhantomStatusChangeSource.ADMIN_COMMAND);
-                }
-                if (disabled) {
-                    String disableMsg = configManager.formatMessage(player, "admin.disable-success", "%player%", targetPlayerName);
-                    messageUtil.sendMessage(player, disableMsg);
-                } else {
-                    String blockedMsg = configManager.formatMessage(player, "admin.disable-blocked", "%player%", targetPlayerName);
-                    messageUtil.sendMessage(player, blockedMsg);
-                }
-                break;
-            case "status":
-                boolean status;
-                if (targetOffline) {
-                    status = plugin.getDatabaseManager().getPlayerPhantomsStatusDirect(targetUuid);
-                } else {
-                    status = phantomManager.hasPhantomsEnabled(targetPlayer);
-                }
-                String statusText = status ? configManager.getMessage(player, "admin.status-enabled") : configManager.getMessage(player, "admin.status-disabled");
-                String statusMsg = configManager.formatMessage(player, "admin.status", "%player%", targetPlayerName, "%status%", statusText);
-                if (targetOffline) {
-                    statusMsg += " " + configManager.getMessage(player, "admin.status-offline");
-                }
-                messageUtil.sendMessage(player, statusMsg);
-                break;
-            default:
-                String invalidMsg = configManager.formatMessage(
-                        player, "admin.invalid-subcommand", "%maincommand%", registeredMainCommand);
-                messageUtil.sendMessage(player, invalidMsg);
-                break;
-        }
+            Player online = Bukkit.getPlayer(target);
+            if (adminSubCommand.equals("status")) {
+                var query = plugin.getDatabaseManager().getPlayerPhantomsStatusAsync(target);
+                var report = query.thenCompose(status -> SchedulerUtil.onPlayer(player, () -> {
+                    String value = configManager.getMessage(player, status ? "admin.status-enabled" : "admin.status-disabled");
+                    String text = configManager.formatMessage(player, "admin.status", "%player%", name, "%status%", value);
+                    if (online == null) text += " " + configManager.getMessage(player, "admin.status-offline");
+                    messageUtil.sendMessage(player, text);
+                    return true;
+                }));
+                messageUtil.onResult(player, report, () -> {});
+            } else {
+                boolean enabled = adminSubCommand.equals("enable");
+                var change = online == null ? plugin.getDatabaseManager().setPlayerPhantomsStatusAsync(target, enabled)
+                        : changeOnline(online, enabled);
+                messageUtil.onResult(player, change, () -> messageUtil.sendMessage(player, configManager.formatMessage(
+                        player, enabled ? "admin.enable-success" : "admin.disable-success", "%player%", name)));
+            }
+        });
     }
-    
+
+    private CompletableFuture<UUID> resolve(String name) {
+        Player online = Bukkit.getPlayer(name);
+        if (online != null) return CompletableFuture.completedFuture(online.getUniqueId());
+        var result = new CompletableFuture<UUID>();
+        Bukkit.getAsyncScheduler().runNow(plugin, task -> {
+            try {
+                OfflinePlayer target = Bukkit.getOfflinePlayer(name);
+                result.complete(target.hasPlayedBefore() || target.isOnline() ? target.getUniqueId() : null);
+            } catch (RuntimeException e) {
+                result.completeExceptionally(e);
+            }
+        });
+        return result;
+    }
+
+    private void changeSelf(Player player, Boolean value) {
+        messageUtil.onResult(player, messageUtil.changePlayer(phantomManager, player, value,
+                PhantomStatusChangeSource.COMMAND), () -> {});
+    }
+
+    private CompletableFuture<Boolean> changeOnline(Player player, boolean value) {
+        return messageUtil.changePlayer(phantomManager, player, value, PhantomStatusChangeSource.ADMIN_COMMAND);
+    }
+
     private void showHelp(Player player) {
         String mainCommand = registeredMainCommand;
         String reloadCommand = registeredReloadCommand;
@@ -241,105 +231,51 @@ public class PhantomControlCommand implements CommandExecutor {
             return;
         }
 
-        int successCount = 0;
-        int failCount = 0;
-
-        for (int i = 3; i < args.length; i++) {
-            String targetPlayerName = args[i];
-            Player targetPlayer = org.bukkit.Bukkit.getPlayer(targetPlayerName);
-
-            if (targetPlayer != null) {
-                // 在线玩家：走正常流程
-                if (batchSubCommand.equals("enable")) {
-                    if (enablePlayer(targetPlayer, PhantomStatusChangeSource.ADMIN_COMMAND)) {
-                        successCount++;
-                    } else {
-                        failCount++;
-                    }
-                } else {
-                    if (disablePlayer(targetPlayer, PhantomStatusChangeSource.ADMIN_COMMAND)) {
-                        successCount++;
-                    } else {
-                        failCount++;
-                    }
+        boolean enabled = batchSubCommand.equals("enable");
+        List<CompletableFuture<UUID>> targets = new ArrayList<>();
+        for (int i = 3; i < args.length; i++) targets.add(resolve(args[i]).exceptionally(error -> null));
+        CompletableFuture.allOf(targets.toArray(CompletableFuture[]::new)).thenCompose(unused -> {
+            List<CompletableFuture<Boolean>> changes = new ArrayList<>();
+            List<UUID> offline = new ArrayList<>();
+            for (var target : targets) {
+                UUID id = target.join();
+                if (id == null) {
+                    changes.add(CompletableFuture.completedFuture(false));
+                    continue;
                 }
-            } else {
-                // 尝试离线玩家
-                OfflinePlayer offlinePlayer = resolveOfflinePlayer(targetPlayerName);
-                if (offlinePlayer != null) {
-                    boolean enabled = batchSubCommand.equals("enable");
-                    plugin.getDatabaseManager().setPlayerPhantomsStatusDirect(offlinePlayer.getUniqueId(), enabled);
-                    successCount++;
-                } else {
-                    failCount++;
-                }
+                Player online = Bukkit.getPlayer(id);
+                if (online == null) offline.add(id);
+                else changes.add(changeOnline(online, enabled).exceptionally(error -> false));
             }
-        }
-
-        String action = batchSubCommand.equals("enable")
-            ? configManager.getMessage(player, "command.status_enabled", "Enabled")
-            : configManager.getMessage(player, "command.status_disabled", "Disabled");
-        String batchResult = configManager.formatMessage(player, "admin.batch-success",
-            "%action%", action,
-            "%success%", String.valueOf(successCount),
-            "%fail%", String.valueOf(failCount));
-        messageUtil.sendMessage(player, batchResult);
-
-        if (configManager.isDebugEnabled()) {
-            plugin.getLogger().info("管理员 " + player.getName() + " 批量" + action + "幻翼: 成功 " + successCount + " 个, 失败 " + failCount + " 个");
-        }
-    }
-    
-    private boolean enablePlayer(Player player) {
-        return enablePlayer(player, PhantomStatusChangeSource.COMMAND);
+            changes.addAll(plugin.getDatabaseManager().setOfflineBatch(offline, enabled));
+            return CompletableFuture.allOf(changes.toArray(CompletableFuture[]::new))
+                    .thenApply(done -> changes.stream().filter(CompletableFuture::join).count());
+        }).thenAccept(success -> SchedulerUtil.onPlayer(player, () -> {
+            String action = configManager.getMessage(player, enabled ? "command.status_enabled" : "command.status_disabled");
+            messageUtil.sendMessage(player, configManager.formatMessage(player, "admin.batch-success",
+                    "%action%", action, "%success%", Long.toString(success),
+                    "%fail%", Long.toString(targets.size() - success)));
+            return true;
+        }));
     }
 
-    private boolean enablePlayer(Player player, PhantomStatusChangeSource source) {
-        if (!phantomManager.enablePhantoms(player, source)) {
-            return false;
-        }
-        String message = configManager.getMessage(player, "command.enabled");
-        messageUtil.sendOnChange(player, message,
-            configManager.getMessage(player, "command.enabled"),
-            configManager.getMessage(player, "command.enabled"));
-        return true;
-    }
-    
-    /**
-     * 为玩家禁用幻翼。
-     * @return true 表示已成功禁用，false 表示玩家无权限禁用
-     */
-    private boolean disablePlayer(Player player) {
-        return disablePlayer(player, PhantomStatusChangeSource.COMMAND);
-    }
-
-    private boolean disablePlayer(Player player, PhantomStatusChangeSource source) {
-        if (!phantomManager.canDisablePhantoms(player)) {
-            return false;
-        }
-        if (!phantomManager.disablePhantoms(player, source)) {
-            return false;
-        }
-        String message = configManager.getMessage(player, "command.disabled");
-        messageUtil.sendOnChange(player, message,
-            configManager.getMessage(player, "command.disabled"),
-            configManager.getMessage(player, "command.disabled"));
-        return true;
-    }
-    
     private void handleServerCommand(Player player) {
-        int totalPlayers = org.bukkit.Bukkit.getOnlinePlayers().size();
+        int loading = 0;
         int enabledCount = 0;
         int disabledCount = 0;
         
         for (Player onlinePlayer : org.bukkit.Bukkit.getOnlinePlayers()) {
-            if (phantomManager.hasPhantomsEnabled(onlinePlayer)) {
+            Boolean status = plugin.getDatabaseManager().cachedStatus(onlinePlayer.getUniqueId());
+            if (status == null) {
+                loading++;
+            } else if (status) {
                 enabledCount++;
             } else {
                 disabledCount++;
             }
         }
         
+        int totalPlayers = enabledCount + disabledCount + loading;
         double enabledPercentage = totalPlayers > 0 ? (double) enabledCount / totalPlayers * 100 : 0;
         double disabledPercentage = totalPlayers > 0 ? (double) disabledCount / totalPlayers * 100 : 0;
         
@@ -352,20 +288,12 @@ public class PhantomControlCommand implements CommandExecutor {
             "%count%", String.valueOf(disabledCount), 
             "%percentage%", String.format("%.1f", disabledPercentage)));
         
+        if (loading > 0) messageUtil.sendMessage(player, configManager.formatMessage(player,
+                "admin.server-status-loading", "%count%", Integer.toString(loading)));
+
         if (configManager.isDebugEnabled()) {
             plugin.getLogger().info("管理员 " + player.getName() + " 查看服务器幻翼状态: 总在线 " + totalPlayers + " 人, 启用 " + enabledCount + " 人, 禁用 " + disabledCount + " 人");
         }
     }
 
-    /**
-     * 通过玩家名解析离线玩家。
-     * 返回 null 表示该玩家从未登录过服务器。
-     */
-    private OfflinePlayer resolveOfflinePlayer(String playerName) {
-        OfflinePlayer offlinePlayer = org.bukkit.Bukkit.getOfflinePlayer(playerName);
-        if (offlinePlayer == null || !offlinePlayer.hasPlayedBefore()) {
-            return null;
-        }
-        return offlinePlayer;
-    }
 }

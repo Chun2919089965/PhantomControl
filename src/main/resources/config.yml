@@ -1,6 +1,6 @@
 # PhantomControl 配置文件
 # 配置文件版本（请勿手动修改，升级插件时会自动更新）
-config-version: 3
+config-version: 4
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 # 插件设置
@@ -61,10 +61,10 @@ settings:
 # 数据库设置
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
 database:
-  # 数据库类型 (flatfile 或 mysql)
+  # 数据库类型 (flatfile、mysql 或 postgresql)
   type: "flatfile"
 
-  # 自动保存间隔（秒），0表示不启用自动保存
+  # 待保存修改的额外刷新间隔（秒）；0 关闭定时刷新，保存失败仍会重试
   auto-save-interval: 300
 
   # MySQL 数据库配置
@@ -75,7 +75,16 @@ database:
     database: "phantom_control"
     prefix: "phc_"
 
-  # 缓存过期时间（分钟），超过此时间的缓存条目会在清理时保存并移除
+  # PostgreSQL 数据库配置；修改类型后执行 /pcr migrate 可迁移全部玩家
+  postgresql:
+    address: "localhost:5432"
+    username: "username"
+    password: "password"
+    database: "phantom_control"
+    prefix: "phc_"
+    sslmode: "prefer"
+
+  # 离线查询缓存有效时间（分钟），0 表示不缓存离线查询
   cache-timeout-minutes: 60
 
 # ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━

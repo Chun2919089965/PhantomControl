@@ -2,381 +2,299 @@ package yyz.chl.phantomcontrol.manager;
 
 import org.bukkit.entity.Player;
 import yyz.chl.phantomcontrol.PhantomControl;
+import java.util.*;
+import java.util.concurrent.*;
+import java.util.function.Function;
+import java.util.function.Supplier;
+import java.util.logging.Level;
+import java.util.logging.Logger;
 
-import java.util.HashMap;
-import java.util.Map;
-import java.util.Set;
-import java.util.UUID;
-import java.util.concurrent.CompletableFuture;
-import java.util.concurrent.ConcurrentHashMap;
-import java.util.concurrent.ExecutionException;
-import java.util.concurrent.ExecutorService;
-import java.util.concurrent.Executors;
-import java.util.concurrent.Future;
-import java.util.concurrent.RejectedExecutionException;
-import java.util.concurrent.ScheduledExecutorService;
-import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
-
+/** One worker owns storage I/O. The monitor protects cache state and never waits for I/O. */
 public class DatabaseManager {
-
-    private static class CacheEntry {
-        private final boolean value;
-        private volatile long timestamp;
-
-        private CacheEntry(boolean value) {
-            this.value = value;
-            this.timestamp = System.currentTimeMillis();
-        }
+    private static final class Session {
+        Boolean value;
+        CompletableFuture<Boolean> loading;
     }
 
-    private DatabaseHandler databaseHandler;
-    private final ConcurrentHashMap<UUID, CacheEntry> playerDataCache;
-    private final Set<UUID> activePlayerIds;
-    private final Set<UUID> loadingPlayerIds;
-    private final ConfigManager configManager;
-    private final PhantomControl plugin;
-    private final ScheduledExecutorService cleanupExecutor;
-    private final ExecutorService databaseExecutor;
-    private final Object databaseIoLock = new Object();
-    private volatile DatabaseSettings activeDatabaseSettings;
+    private record Pending(boolean value, CompletableFuture<Boolean> saved) {}
+    private record OfflineValue(boolean value, long time) {}
+    public record SwitchResult(boolean changed, int migrated) {}
 
-    public DatabaseManager(PhantomControl plugin, ConfigManager configManager) {
-        this.plugin = plugin;
-        this.configManager = configManager;
-        this.playerDataCache = new ConcurrentHashMap<>();
-        this.activePlayerIds = ConcurrentHashMap.newKeySet();
-        this.loadingPlayerIds = ConcurrentHashMap.newKeySet();
-        this.cleanupExecutor = Executors.newSingleThreadScheduledExecutor();
-        this.databaseExecutor = Executors.newSingleThreadExecutor();
-        initializeDatabase();
-        startCacheCleanup();
+    private final Map<UUID, Session> online = new HashMap<>();
+    private final Map<UUID, OfflineValue> offline = new HashMap<>();
+    private final Map<UUID, Pending> pending = new HashMap<>();
+    private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
+    private final Function<DatabaseSettings, DatabaseHandler> factory;
+    private final Logger log;
+    private final Supplier<Long> timeoutMinutes;
+    private DatabaseSettings settings;
+    private DatabaseHandler handler;
+    private volatile java.util.function.Consumer<UUID> onLoaded = id -> {};
+    private boolean switching;
+    private boolean closed;
+    private boolean flushQueued;
+
+    public DatabaseManager(PhantomControl plugin, ConfigManager config) {
+        this(config.databaseSettings(), settings -> settings.type().equals("flatfile")
+                ? new FlatFileDatabaseHandler(plugin.getDataFolder().toPath().resolve("playerdata.yml"))
+                : new SqlDatabaseHandler(settings), plugin.getLogger(),
+                () -> config.getLong("database.cache-timeout-minutes", 60));
     }
 
-    private void initializeDatabase() {
-        DatabaseSettings settings = DatabaseSettings.from(configManager);
-        DatabaseHandler handler = createDatabaseHandler(settings);
+    DatabaseManager(DatabaseSettings settings, Function<DatabaseSettings, DatabaseHandler> factory,
+                    Logger log, Supplier<Long> timeoutMinutes) {
+        this.settings = settings;
+        this.factory = factory;
+        this.log = log;
+        this.timeoutMinutes = timeoutMinutes;
+        this.handler = open(settings);
+        worker.scheduleWithFixedDelay(this::maintain, 30, 30, TimeUnit.SECONDS);
+    }
+
+    private DatabaseHandler open(DatabaseSettings target) {
+        DatabaseHandler next = factory.apply(target);
         try {
-            handler.connect();
-            handler.initialize();
-            this.databaseHandler = handler;
-            this.activeDatabaseSettings = settings;
+            next.connect();
+            next.initialize();
+            return next;
         } catch (RuntimeException e) {
-            handler.closeConnection();
+            next.closeConnection();
             throw e;
         }
     }
 
-    private DatabaseHandler createDatabaseHandler(DatabaseSettings settings) {
-        if (settings.type().equals("mysql")) {
-            return new MySQLDatabaseHandler(plugin, configManager);
-        }
-        return new FlatFileDatabaseHandler(plugin);
+    public void onPlayerLoaded(java.util.function.Consumer<UUID> listener) {
+        this.onLoaded = listener;
     }
 
-    private void startCacheCleanup() {
-        cleanupExecutor.scheduleAtFixedRate(() -> {
-            long now = System.currentTimeMillis();
-            long timeout = configManager.getLong("database.cache-timeout-minutes", 60) * 60 * 1000L;
-
-            playerDataCache.entrySet().removeIf(entry -> {
-                UUID playerId = entry.getKey();
-                if (activePlayerIds.contains(playerId)) {
-                    entry.getValue().timestamp = now;
-                    return false;
-                }
-
-                if (now - entry.getValue().timestamp > timeout) {
-                    queueSave(playerId, entry.getValue().value, null);
-                    return true;
-                }
-                return false;
-            });
-        }, 1, 1, TimeUnit.HOURS);
-    }
-
-    public boolean reloadDatabase() {
-        DatabaseSettings requestedSettings = DatabaseSettings.from(configManager);
-        if (requestedSettings.equals(activeDatabaseSettings)) {
-            return false;
-        }
-
-        synchronized (databaseIoLock) {
-            waitForPendingDatabaseTasksLocked();
-            saveAllData();
-
-            DatabaseHandler replacement = createDatabaseHandler(requestedSettings);
-            try {
-                replacement.connect();
-                replacement.initialize();
-            } catch (RuntimeException e) {
-                replacement.closeConnection();
-                throw e;
-            }
-
-            DatabaseHandler previous = databaseHandler;
-            databaseHandler = replacement;
-            activeDatabaseSettings = requestedSettings;
-            previous.closeConnection();
-            saveAllData();
-            return true;
+    private synchronized void maintain() {
+        if (closed || switching) return;
+        long cutoff = System.currentTimeMillis() - TimeUnit.MINUTES.toMillis(timeoutMinutes.get());
+        offline.values().removeIf(entry -> entry.time() <= cutoff);
+        saveAllData();
+        for (var entry : online.entrySet()) {
+            Session session = entry.getValue();
+            if (session.value == null && session.loading == null) load(entry.getKey(), session);
         }
     }
 
     public CompletableFuture<Boolean> loadPlayerData(Player player) {
-        UUID playerId = player.getUniqueId();
-        String playerName = player.getName();
-        activePlayerIds.add(playerId);
+        return loadOnline(player.getUniqueId());
+    }
 
-        CacheEntry existingEntry = playerDataCache.get(playerId);
-        if (existingEntry != null) {
-            existingEntry.timestamp = System.currentTimeMillis();
-            return CompletableFuture.completedFuture(existingEntry.value);
+    synchronized CompletableFuture<Boolean> loadOnline(UUID id) {
+        Session session = online.computeIfAbsent(id, unused -> new Session());
+        offline.remove(id);
+        if (closed || switching) return unavailable();
+        return load(id, session);
+    }
+
+    synchronized CompletableFuture<Boolean> awaitOnline(UUID id) {
+        Session session = online.get(id);
+        return closed || switching || session == null ? unavailable() : load(id, session);
+    }
+
+    private CompletableFuture<Boolean> load(UUID id, Session session) {
+        if (session.value != null) return CompletableFuture.completedFuture(session.value);
+        Pending change = pending.get(id);
+        if (change != null) {
+            session.value = change.value();
+            onLoaded.accept(id);
+            return CompletableFuture.completedFuture(session.value);
         }
-
-        loadingPlayerIds.add(playerId);
+        if (session.loading != null) return session.loading;
         CompletableFuture<Boolean> result = new CompletableFuture<>();
-        synchronized (databaseIoLock) {
+        session.loading = result;
+        worker.execute(() -> {
             try {
-                databaseExecutor.submit(() -> {
-                    try {
-                        boolean phantomsEnabled = databaseHandler.loadPlayerData(playerId);
-                        if (activePlayerIds.contains(playerId)) {
-                            playerDataCache.putIfAbsent(playerId, new CacheEntry(phantomsEnabled));
-                            CacheEntry cachedEntry = playerDataCache.get(playerId);
-                            if (cachedEntry != null) {
-                                cachedEntry.timestamp = System.currentTimeMillis();
-                            }
-                        }
-
-                        if (configManager.isDebugEnabled()) {
-                            plugin.getLogger().info("已异步加载玩家数据: " + playerName + " (" + playerId + "), 幻翼: "
-                                    + (phantomsEnabled ? "启用" : "禁用"));
-                        }
-
-                        result.complete(phantomsEnabled);
-                    } catch (RuntimeException e) {
-                        result.completeExceptionally(e);
-                    } finally {
-                        loadingPlayerIds.remove(playerId);
-                    }
-                });
-            } catch (RejectedExecutionException e) {
-                loadingPlayerIds.remove(playerId);
+                boolean value = handler.loadPlayerData(id);
+                synchronized (this) {
+                    if (online.get(id) != session) throw new IllegalStateException("Player session ended");
+                    session.value = value;
+                    session.loading = null;
+                }
+                onLoaded.accept(id);
+                result.complete(value);
+            } catch (RuntimeException e) {
+                synchronized (this) { session.loading = null; }
                 result.completeExceptionally(e);
+                log.log(Level.WARNING, "Cannot load player " + id, e);
             }
-        }
+        });
         return result;
     }
 
-    public void savePlayerData(Player player) {
-        UUID playerId = player.getUniqueId();
-        String playerName = player.getName();
-        activePlayerIds.remove(playerId);
-        loadingPlayerIds.remove(playerId);
-
-        CacheEntry entry = playerDataCache.remove(playerId);
-        if (entry != null) {
-            queueSave(playerId, entry.value, "已保存玩家数据: " + playerName + " (" + playerId + ")");
-        }
+    public synchronized void savePlayerData(Player player) {
+        online.remove(player.getUniqueId());
     }
 
-    public void saveAllData() {
-        Map<UUID, Boolean> playerDataMap = new HashMap<>();
-        for (Map.Entry<UUID, CacheEntry> entry : playerDataCache.entrySet()) {
-            playerDataMap.put(entry.getKey(), entry.getValue().value);
-        }
-
-        synchronized (databaseIoLock) {
-            databaseHandler.saveAllData(playerDataMap);
-        }
+    public synchronized Boolean cachedStatus(UUID id) {
+        Session session = online.get(id);
+        return switching || session == null ? null : session.value;
     }
 
-    /**
-     * Returns the cached status for online logic. This method never performs database I/O.
-     */
-    public boolean getPlayerPhantomsStatus(UUID playerId) {
-        CacheEntry entry = playerDataCache.get(playerId);
-        if (entry != null) {
-            entry.timestamp = System.currentTimeMillis();
-            return entry.value;
+    public boolean getPlayerPhantomsStatus(UUID id) {
+        return Boolean.TRUE.equals(cachedStatus(id));
+    }
+
+    public synchronized CompletableFuture<Boolean> getPlayerPhantomsStatusAsync(UUID id) {
+        if (closed || switching) return unavailable();
+        Session session = online.get(id);
+        if (session != null) return load(id, session);
+        Pending change = pending.get(id);
+        if (change != null) return CompletableFuture.completedFuture(change.value());
+        OfflineValue cached = offline.get(id);
+        if (cached != null && System.currentTimeMillis() - cached.time() < TimeUnit.MINUTES.toMillis(timeoutMinutes.get())) {
+            return CompletableFuture.completedFuture(cached.value());
         }
-        if (loadingPlayerIds.contains(playerId)) {
-            return false;
+        return CompletableFuture.supplyAsync(() -> {
+            boolean value = handler.loadPlayerData(id);
+            synchronized (this) {
+                if (!online.containsKey(id) && !pending.containsKey(id)) {
+                    offline.put(id, new OfflineValue(value, System.currentTimeMillis()));
+                }
+            }
+            return value;
+        }, worker);
+    }
+
+    public synchronized boolean setPlayerPhantomsStatus(UUID id, boolean value) {
+        Session session = online.get(id);
+        if (closed || switching || session == null || session.value == null) return false;
+        if (session.value != value) {
+            session.value = value;
+            queueWrite(id, value);
         }
         return true;
     }
 
-    /**
-     * Directly reads a player status from storage. Intended for offline admin queries.
-     */
-    public boolean getPlayerPhantomsStatusDirect(UUID playerId) {
-        CacheEntry entry = playerDataCache.get(playerId);
-        if (entry != null) {
-            return entry.value;
-        }
-        synchronized (databaseIoLock) {
-            waitForPendingDatabaseTasksLocked();
-            return databaseHandler.loadPlayerData(playerId);
-        }
+    public synchronized CompletableFuture<Boolean> whenStored(UUID id) {
+        Pending change = pending.get(id);
+        if (change == null) return CompletableFuture.completedFuture(true);
+        if (change.saved().isCompletedExceptionally()) return queueWrite(id, change.value());
+        return change.saved();
     }
 
-    public CompletableFuture<Boolean> getPlayerPhantomsStatusAsync(UUID playerId) {
-        CacheEntry entry = playerDataCache.get(playerId);
-        if (entry != null) {
-            entry.timestamp = System.currentTimeMillis();
-            return CompletableFuture.completedFuture(entry.value);
-        }
+    public synchronized CompletableFuture<Boolean> setPlayerPhantomsStatusAsync(UUID id, boolean value) {
+        if (closed || switching || online.containsKey(id)) return unavailable();
+        return queueWrite(id, value);
+    }
 
-        CompletableFuture<Boolean> result = new CompletableFuture<>();
-        synchronized (databaseIoLock) {
+    public synchronized List<CompletableFuture<Boolean>> setOfflineBatch(List<UUID> ids, boolean value) {
+        List<CompletableFuture<Boolean>> results = new ArrayList<>(ids.size());
+        for (UUID id : ids) results.add(setPlayerPhantomsStatusAsync(id, value).exceptionally(error -> false));
+        return results;
+    }
+
+    private CompletableFuture<Boolean> queueWrite(UUID id, boolean value) {
+        Pending previous = pending.get(id);
+        if (previous != null && previous.value() == value && !previous.saved().isDone()) return previous.saved();
+        Pending next = new Pending(value, new CompletableFuture<>());
+        pending.put(id, next);
+        offline.remove(id);
+        if (previous != null && !previous.saved().isDone() && previous.value() != value) {
+            previous.saved().complete(false);
+        }
+        saveAllData();
+        return next.saved();
+    }
+
+    public synchronized void saveAllData() {
+        if (closed || switching || flushQueued || pending.isEmpty()) return;
+        flushQueued = true;
+        worker.execute(() -> {
+            synchronized (this) { flushQueued = false; }
             try {
-                databaseExecutor.submit(() -> {
-                    try {
-                        result.complete(databaseHandler.loadPlayerData(playerId));
-                    } catch (RuntimeException e) {
-                        result.completeExceptionally(e);
-                    }
-                });
-            } catch (RejectedExecutionException e) {
-                result.completeExceptionally(e);
-            }
-        }
-        return result;
-    }
-
-    /**
-     * Directly writes storage and updates cache. Intended for offline admin operations.
-     */
-    public void setPlayerPhantomsStatusDirect(UUID playerId, boolean enabled) {
-        playerDataCache.put(playerId, new CacheEntry(enabled));
-        synchronized (databaseIoLock) {
-            waitForPendingDatabaseTasksLocked();
-            databaseHandler.savePlayerData(playerId, enabled);
-        }
-    }
-
-    public CompletableFuture<Boolean> setPlayerPhantomsStatusAsync(UUID playerId, boolean enabled) {
-        playerDataCache.put(playerId, new CacheEntry(enabled));
-        loadingPlayerIds.remove(playerId);
-
-        CompletableFuture<Boolean> result = new CompletableFuture<>();
-        Runnable saveTask = () -> {
-            try {
-                databaseHandler.savePlayerData(playerId, enabled);
-                result.complete(true);
+                flush();
             } catch (RuntimeException e) {
-                result.completeExceptionally(e);
+                log.log(Level.WARNING, "Player changes retained for retry", e);
             }
-        };
-
-        synchronized (databaseIoLock) {
-            try {
-                databaseExecutor.submit(saveTask);
-            } catch (RejectedExecutionException e) {
-                saveTask.run();
-            }
-        }
-        return result;
-    }
-
-    public void setPlayerPhantomsStatus(UUID playerId, boolean enabled) {
-        playerDataCache.compute(playerId, (key, currentEntry) -> {
-            boolean currentStatus = currentEntry != null ? currentEntry.value : true;
-            if (currentStatus == enabled) {
-                CacheEntry entry = currentEntry != null ? currentEntry : new CacheEntry(enabled);
-                entry.timestamp = System.currentTimeMillis();
-                return entry;
-            }
-
-            CacheEntry newEntry = new CacheEntry(enabled);
-            queueSave(playerId, enabled, null);
-            return newEntry;
         });
     }
 
-    private void queueSave(UUID playerId, boolean phantomsEnabled, String debugMessage) {
-        Runnable saveTask = () -> {
+    private void flush() {
+        Map<UUID, Pending> snapshot;
+        synchronized (this) { snapshot = Map.copyOf(pending); }
+        if (snapshot.isEmpty()) return;
+        Map<UUID, Boolean> values = new HashMap<>();
+        snapshot.forEach((id, change) -> values.put(id, change.value()));
+        try {
+            handler.saveAllData(values);
+        } catch (RuntimeException e) {
+            snapshot.values().forEach(change -> change.saved().completeExceptionally(e));
+            throw e;
+        }
+        synchronized (this) {
+            snapshot.forEach((id, change) -> pending.remove(id, change));
+        }
+        snapshot.values().forEach(change -> change.saved().complete(true));
+    }
+
+    synchronized CompletableFuture<SwitchResult> switchTo(DatabaseSettings target, boolean migrate) {
+        if (closed || switching) return unavailable();
+        if (settings.equals(target)) {
+            if (migrate) return CompletableFuture.failedFuture(new IllegalArgumentException("Source and destination are identical"));
+            return CompletableFuture.completedFuture(new SwitchResult(false, 0));
+        }
+        switching = true;
+        return CompletableFuture.supplyAsync(() -> {
             try {
-                databaseHandler.savePlayerData(playerId, phantomsEnabled);
-                if (debugMessage != null && configManager.isDebugEnabled()) {
-                    plugin.getLogger().info(debugMessage);
+                flush();
+                DatabaseHandler next = open(target);
+                int count = 0;
+                try {
+                    if (migrate) {
+                        Map<UUID, Boolean> all = handler.readAll();
+                        count = all.size();
+                        try {
+                            next.saveAllData(all);
+                        } catch (RuntimeException e) {
+                            throw new IllegalStateException("Migration: read " + count
+                                    + ", committed 0, failed " + count, e);
+                        }
+                    }
+                } catch (RuntimeException e) {
+                    next.closeConnection();
+                    throw e;
                 }
-            } catch (RuntimeException e) {
-                plugin.getLogger().severe("保存玩家数据失败: " + playerId + " - " + e.getMessage());
+                DatabaseHandler old = handler;
+                synchronized (this) {
+                    handler = next;
+                    settings = target;
+                    online.replaceAll((id, session) -> new Session());
+                    offline.clear();
+                }
+                try {
+                    old.closeConnection();
+                } catch (RuntimeException e) {
+                    log.log(Level.WARNING, "Destination active, previous connection failed to close", e);
+                }
+                return new SwitchResult(true, count);
+            } finally {
+                synchronized (this) { switching = false; }
             }
-        };
-
-        synchronized (databaseIoLock) {
-            try {
-                databaseExecutor.submit(saveTask);
-            } catch (RejectedExecutionException e) {
-                saveTask.run();
-            }
-        }
+        }, worker);
     }
 
-    private void waitForPendingDatabaseTasksLocked() {
-        try {
-            Future<?> marker = databaseExecutor.submit(() -> {
-            });
-            marker.get(10, TimeUnit.SECONDS);
-        } catch (RejectedExecutionException ignored) {
-        } catch (TimeoutException e) {
-            plugin.getLogger().warning("等待数据库任务队列完成超时");
-        } catch (InterruptedException e) {
-            plugin.getLogger().warning("等待数据库任务队列完成时被中断: " + e.getMessage());
-            Thread.currentThread().interrupt();
-        } catch (ExecutionException e) {
-            plugin.getLogger().warning("等待数据库任务队列完成时发生错误: " + e.getMessage());
-        }
+    public CompletableFuture<SwitchResult> reloadDatabase(ConfigManager config, boolean migrate) {
+        return switchTo(config.databaseSettings(), migrate);
     }
 
-    private void shutdownDatabaseExecutorLocked() {
-        databaseExecutor.shutdown();
-        try {
-            if (!databaseExecutor.awaitTermination(10, TimeUnit.SECONDS)) {
-                plugin.getLogger().warning("数据库任务线程池未能在10秒内关闭");
-            }
-        } catch (InterruptedException e) {
-            plugin.getLogger().warning("等待数据库任务线程池关闭时被中断: " + e.getMessage());
-            Thread.currentThread().interrupt();
-        }
+    private static <T> CompletableFuture<T> unavailable() {
+        return CompletableFuture.failedFuture(new IllegalStateException("Player or storage changed, retry the operation"));
     }
 
     public void closeConnection() {
-        cleanupExecutor.shutdownNow();
-        try {
-            if (!cleanupExecutor.awaitTermination(5, TimeUnit.SECONDS)) {
-                plugin.getLogger().warning("缓存清理线程池未能在5秒内关闭");
-            }
-        } catch (InterruptedException e) {
-            plugin.getLogger().warning("关闭缓存清理线程池时被中断: " + e.getMessage());
-            Thread.currentThread().interrupt();
+        CompletableFuture<Void> drained;
+        synchronized (this) {
+            if (closed) return;
+            closed = true;
+            drained = CompletableFuture.runAsync(() -> {
+                try { flush(); }
+                finally { handler.closeConnection(); }
+            }, worker);
+            worker.shutdown();
         }
-
-        synchronized (databaseIoLock) {
-            waitForPendingDatabaseTasksLocked();
-            saveAllData();
-            shutdownDatabaseExecutorLocked();
-            databaseHandler.closeConnection();
-        }
-    }
-
-    private record DatabaseSettings(String type, String address, String database, String username,
-                                    String password, String prefix) {
-        private static DatabaseSettings from(ConfigManager configManager) {
-            String type = configManager.getDatabaseType();
-            if (!type.equals("mysql")) {
-                return new DatabaseSettings(type, null, null, null, null, null);
-            }
-            return new DatabaseSettings(
-                    type,
-                    configManager.getMySQLAddress(),
-                    configManager.getMySQLDatabase(),
-                    configManager.getMySQLUsername(),
-                    configManager.getMySQLPassword(),
-                    configManager.getMySQLPrefix());
-        }
+        drained.join();
     }
 }

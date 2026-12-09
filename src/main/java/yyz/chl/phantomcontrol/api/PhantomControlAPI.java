@@ -9,7 +9,7 @@ import java.util.concurrent.CompletableFuture;
 public interface PhantomControlAPI {
 
     /**
-     * Returns the cached status for an online player.
+     * Returns the cached status for an online player. Returns false while the preference is loading.
      */
     boolean arePhantomsEnabled(Player player);
 
@@ -19,7 +19,8 @@ public interface PhantomControlAPI {
     CompletableFuture<Boolean> arePhantomsEnabled(UUID playerId);
 
     /**
-     * Changes an online player's status through the normal event pipeline.
+     * Call on the player's owning thread. Returns false if data is loading or the change is blocked.
+     * A successful change is queued for persistence.
      */
     boolean setPhantomsEnabled(Player player, boolean enabled);
 
@@ -29,7 +30,8 @@ public interface PhantomControlAPI {
     boolean setPhantomsEnabled(Player player, boolean enabled, PhantomStatusChangeSource source);
 
     /**
-     * Stores a UUID status asynchronously. Online players should prefer the Player overload.
+     * Waits for online data and schedules online changes on the player's owning thread.
+     * Completes after storage confirms the write, or exceptionally on a storage error.
      */
     CompletableFuture<Boolean> setPhantomsEnabled(UUID playerId, boolean enabled);
 

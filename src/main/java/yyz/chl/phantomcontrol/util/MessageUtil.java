@@ -40,6 +40,35 @@ public class MessageUtil {
         }
     }
 
+    public java.util.concurrent.CompletableFuture<Boolean> changePlayer(
+            yyz.chl.phantomcontrol.manager.PhantomManager manager, Player player, Boolean requested,
+            yyz.chl.phantomcontrol.api.PhantomStatusChangeSource source) {
+        return manager.withLoadedPlayer(player, () -> {
+            boolean enabled = requested == null ? !manager.hasPhantomsEnabled(player) : requested;
+            return manager.changeAndSave(player, enabled, source).thenCompose(saved ->
+                    SchedulerUtil.onPlayer(player, () -> {
+                        if (saved) {
+                            String message = configManager.getMessage(player, enabled ? "command.enabled" : "command.disabled");
+                            sendOnChange(player, message, message, message);
+                        }
+                        return saved;
+                    }));
+        }).thenCompose(result -> result);
+    }
+
+    public void onResult(Player recipient, java.util.concurrent.CompletableFuture<Boolean> result,
+                         Runnable onSuccess) {
+        result.whenComplete((success, error) -> SchedulerUtil.onPlayer(recipient, () -> {
+            if (error != null || !Boolean.TRUE.equals(success)) {
+                sendMessage(recipient, configManager.getMessage(recipient,
+                        error != null ? "command.storage-error" : "command.change-blocked"));
+            } else {
+                onSuccess.run();
+            }
+            return true;
+        }));
+    }
+
     private MessageType getDefaultType() {
         String typeStr = configManager.getString("settings.message.default-type", "CHAT");
         try {

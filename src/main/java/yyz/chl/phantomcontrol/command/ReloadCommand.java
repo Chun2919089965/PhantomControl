@@ -25,27 +25,33 @@ public class ReloadCommand implements CommandExecutor {
             return true;
         }
         
-        try {
-            PhantomControl.ReloadResult result = plugin.reloadAll();
-            
-            sender.sendMessage(configManager.getMessage("reload-command.success"));
-            if (result.commandsRequireRestart()) {
-                sender.sendMessage(configManager.getMessage(
-                        "reload-command.commands-restart-required",
-                        "Command names or aliases changed. Restart the server to apply them."));
-            }
-            plugin.getLogger().info(sender.getName() + " 重载了插件配置");
-        } catch (Exception e) {
-            String detail = e.getMessage();
-            if (detail == null || detail.isBlank()) {
-                detail = e.getClass().getSimpleName();
-            }
-            String errorMessage = configManager.formatMessage(
-                    "reload-command.error", "%error%", detail);
-            sender.sendMessage(errorMessage);
-            plugin.getLogger().log(Level.SEVERE, "重载配置失败", e);
+        boolean migrate = args.length == 1 && args[0].equalsIgnoreCase("migrate");
+        if (args.length > 0 && !migrate) {
+            sender.sendMessage("/" + label + " [migrate]");
+            return true;
         }
-        
+        plugin.reloadAllAsync(migrate).whenComplete((result, error) -> {
+            Runnable report = () -> {
+                if (error != null) {
+                    Throwable cause = error;
+                    while (cause instanceof java.util.concurrent.CompletionException && cause.getCause() != null) {
+                        cause = cause.getCause();
+                    }
+                    sender.sendMessage(configManager.formatMessage("reload-command.error", "%error%", cause.toString()));
+                    plugin.getLogger().log(Level.WARNING, "Reload failed", cause);
+                    return;
+                }
+                sender.sendMessage(configManager.getMessage("reload-command.success"));
+                if (migrate) sender.sendMessage(configManager.formatMessage("reload-command.migrated",
+                        "%count%", Integer.toString(result.migrated())));
+                if (result.commandsRequireRestart()) sender.sendMessage(configManager.getMessage("reload-command.commands-restart-required"));
+            };
+            if (sender instanceof org.bukkit.entity.Player player) {
+                yyz.chl.phantomcontrol.util.SchedulerUtil.onPlayer(player, () -> { report.run(); return true; });
+            } else {
+                plugin.getServer().getGlobalRegionScheduler().execute(plugin, report);
+            }
+        });
         return true;
     }
 }

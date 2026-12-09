@@ -7,11 +7,17 @@ import yyz.chl.phantomcontrol.api.PhantomStatusChangeSource;
 import yyz.chl.phantomcontrol.event.PhantomStatusChangeEvent;
 import yyz.chl.phantomcontrol.event.PhantomStatusPreChangeEvent;
 
+import java.util.concurrent.CompletableFuture;
+import java.util.function.Supplier;
+import yyz.chl.phantomcontrol.util.SchedulerUtil;
 import java.util.List;
 import java.util.UUID;
+import java.util.HashMap;
+import java.util.Map;
 
 public class PhantomManager {
 
+    private final Map<UUID, CompletableFuture<?>> actions = new HashMap<>();
     private final DatabaseManager databaseManager;
     private final ConfigManager configManager;
     private final PhantomControl plugin;
@@ -69,7 +75,8 @@ public class PhantomManager {
         }
 
         UUID playerId = player.getUniqueId();
-        boolean oldEnabled = databaseManager.getPlayerPhantomsStatus(playerId);
+        Boolean oldEnabled = databaseManager.cachedStatus(playerId);
+        if (oldEnabled == null) return false;
         if (oldEnabled == enabled) {
             return true;
         }
@@ -80,7 +87,7 @@ public class PhantomManager {
             return false;
         }
 
-        databaseManager.setPlayerPhantomsStatus(playerId, enabled);
+        if (!databaseManager.setPlayerPhantomsStatus(playerId, enabled)) return false;
         Bukkit.getPluginManager().callEvent(new PhantomStatusChangeEvent(player, oldEnabled, enabled, source));
 
         if (configManager.isDebugEnabled()) {
@@ -89,6 +96,33 @@ public class PhantomManager {
         }
 
         return true;
+    }
+
+    public <T> CompletableFuture<T> withLoadedPlayer(Player player, Supplier<T> action) {
+        UUID id = player.getUniqueId();
+        synchronized (actions) {
+            CompletableFuture<?> previous = actions.getOrDefault(id, CompletableFuture.completedFuture(null));
+            var next = previous.handle((done, error) -> true)
+                    .thenCompose(done -> databaseManager.awaitOnline(id))
+                    .thenCompose(value -> SchedulerUtil.onPlayer(player, () -> {
+                        if (databaseManager.cachedStatus(id) == null) throw new IllegalStateException("Storage changed");
+                        return action.get();
+                    }));
+            actions.put(id, next);
+            next.whenComplete((done, error) -> {
+                synchronized (actions) { actions.remove(id, next); }
+            });
+            return next;
+        }
+    }
+
+    public CompletableFuture<Boolean> changeAsync(Player player, boolean requested, PhantomStatusChangeSource source) {
+        return withLoadedPlayer(player, () -> changeAndSave(player, requested, source)).thenCompose(saved -> saved);
+    }
+
+    public CompletableFuture<Boolean> changeAndSave(Player player, boolean value, PhantomStatusChangeSource source) {
+        if (!setPhantomsEnabled(player, value, source)) return CompletableFuture.completedFuture(false);
+        return databaseManager.whenStored(player.getUniqueId());
     }
 
     public boolean hasPhantomsEnabled(Player player) {

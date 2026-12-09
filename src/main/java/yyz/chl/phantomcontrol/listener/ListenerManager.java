@@ -19,9 +19,9 @@ public class ListenerManager {
     
     private void registerListeners(PhantomControl plugin, DatabaseManager databaseManager, PhantomManager phantomManager,
                                    GUIManager guiManager, ConfigManager configManager, MessageUtil messageUtil) {
-        registerListener(plugin, new PlayerJoinListener(databaseManager, phantomManager));
+        registerListener(plugin, new PlayerJoinListener(databaseManager));
         registerListener(plugin, new PlayerQuitListener(databaseManager));
-        registerListener(plugin, new GUIListener(guiManager, phantomManager, configManager, messageUtil));
+        registerListener(plugin, new GUIListener(guiManager, phantomManager, messageUtil));
         registerListener(plugin, new PlayerWorldChangeListener(phantomManager));
         registerListener(plugin, new PhantomSpawnListener(plugin, phantomManager, configManager));
     }
